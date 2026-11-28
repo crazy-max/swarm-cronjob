@@ -23,7 +23,7 @@ env:
 
 jobs:
   prepare:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       validate-includes: ${{ steps.validate.outputs.matrix }}
       artifact-includes: ${{ steps.artifact.outputs.matrix }}
@@ -49,7 +49,7 @@ jobs:
           fields: platforms
 
   validate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - prepare
     strategy:
@@ -73,7 +73,7 @@ jobs:
             *.platform=${{ matrix.platforms }}
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       -
         name: Checkout
@@ -98,7 +98,7 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
 
   artifact:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       - prepare
       - validate
@@ -156,7 +156,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       # required to create GitHub release
       contents: write
@@ -196,7 +196,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   image:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       # same as global permissions
       contents: read
