@@ -1,11 +1,12 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package metric // import "go.opentelemetry.io/otel/sdk/metric"
+package metric
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -15,13 +16,25 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 )
 
+type viewMatchingMode int
+
+const (
+	viewMatchingModeIndependent viewMatchingMode = iota
+	viewMatchingModeComposable
+)
+
 // config contains configuration options for a MeterProvider.
 type config struct {
-	res            *resource.Resource
-	readers        []Reader
-	views          []View
-	exemplarFilter exemplar.Filter
+	res              *resource.Resource
+	readers          []Reader
+	views            []View
+	exemplarFilter   exemplar.Filter
+	cardinalityLimit int
+	experimental     []experimentalOption
+	viewMatchingMode viewMatchingMode
 }
+
+const defaultCardinalityLimit = 2000
 
 // readerSignals returns a force-flush and shutdown function for a
 // MeterProvider to call in their respective options. All Readers c contains
@@ -66,17 +79,57 @@ func unifyShutdown(funcs []func(context.Context) error) func(context.Context) er
 	}
 }
 
+type experimentalOption interface {
+	Experimental()
+}
+
+// viewMatchingModeOption is structurally matched with options from the
+// experimental sdk/metric/x module across module boundaries.
+type viewMatchingModeOption interface {
+	ViewMatchingMode() int
+	Experimental()
+}
+
 // newConfig returns a config configured with options.
 func newConfig(options []Option) config {
 	conf := config{
-		res:            resource.Default(),
-		exemplarFilter: exemplar.TraceBasedFilter,
+		res:              resource.Default(),
+		exemplarFilter:   exemplar.TraceBasedFilter,
+		cardinalityLimit: defaultCardinalityLimit,
 	}
 	for _, o := range meterProviderOptionsFromEnv() {
 		conf = o.apply(conf)
 	}
 	for _, o := range options {
-		conf = o.apply(conf)
+		switch experimental := o.(type) {
+		case experimentalOption:
+			conf.experimental = append(conf.experimental, experimental)
+			if vOpt, ok := o.(interface {
+				ExperimentalViews() []func(Instrument) (Stream, *bool, bool)
+			}); ok {
+				for _, v := range vOpt.ExperimentalViews() {
+					if v == nil {
+						continue
+					}
+					conf.views = append(conf.views, func(inst Instrument) (Stream, bool) {
+						s, enabled, match := v(inst)
+						s.enabled = enabled
+						return s, match
+					})
+				}
+			}
+			if modeOpt, ok := o.(viewMatchingModeOption); ok {
+				mode := modeOpt.ViewMatchingMode()
+				if mode < int(viewMatchingModeIndependent) || mode > int(viewMatchingModeComposable) {
+					otel.Handle(fmt.Errorf("unsupported view matching mode %d, falling back to independent", mode))
+					conf.viewMatchingMode = viewMatchingModeIndependent
+				} else {
+					conf.viewMatchingMode = viewMatchingMode(mode)
+				}
+			}
+		default:
+			conf = o.apply(conf)
+		}
 	}
 	return conf
 }
@@ -97,6 +150,9 @@ func (o optionFunc) apply(conf config) config {
 // WithResource associates a Resource with a MeterProvider. This Resource
 // represents the entity producing telemetry and is associated with all Meters
 // the MeterProvider will create.
+//
+// Resource res is merged onto [resource.Environment] according to
+// [resource.Merge], where res takes precedence.
 //
 // By default, if this Option is not used, the default Resource from the
 // go.opentelemetry.io/otel/sdk/resource package will be used.
@@ -129,12 +185,17 @@ func WithReader(r Reader) Option {
 //
 // Views are appended to existing ones in a MeterProvider if this option is
 // used multiple times.
+// Nil views are ignored.
 //
 // By default, if this option is not used, the MeterProvider will use the
 // default view.
 func WithView(views ...View) Option {
 	return optionFunc(func(cfg config) config {
-		cfg.views = append(cfg.views, views...)
+		for _, view := range views {
+			if view != nil {
+				cfg.views = append(cfg.views, view)
+			}
+		}
 		return cfg
 	})
 }
@@ -145,12 +206,32 @@ func WithView(views ...View) Option {
 // exemplar reservoir, but the exemplar reservoir makes the final decision of
 // whether to store an exemplar.
 //
-// By default, the [exemplar.SampledFilter]
+// The filter must not be nil.
+//
+// By default, the [exemplar.TraceBasedFilter]
 // is used. Exemplars can be entirely disabled by providing the
 // [exemplar.AlwaysOffFilter].
 func WithExemplarFilter(filter exemplar.Filter) Option {
 	return optionFunc(func(cfg config) config {
 		cfg.exemplarFilter = filter
+		return cfg
+	})
+}
+
+// WithCardinalityLimit sets the global cardinality limit for the MeterProvider.
+//
+// The cardinality limit is the hard limit on the number of metric datapoints
+// that can be collected for a single instrument in a single collect cycle.
+//
+// By default, if this option is not used, a limit of
+// 2000 is applied.
+//
+// Setting this to a zero or negative means no limit is applied.
+// This value applies to all instrument kinds, but can be overridden per kind by
+// the reader's cardinality limit selector (see [WithCardinalityLimitSelector]).
+func WithCardinalityLimit(limit int) Option {
+	return optionFunc(func(cfg config) config {
+		cfg.cardinalityLimit = limit
 		return cfg
 	})
 }
