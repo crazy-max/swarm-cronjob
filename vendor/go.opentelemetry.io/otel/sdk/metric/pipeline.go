@@ -1,23 +1,28 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-package metric // import "go.opentelemetry.io/otel/sdk/metric"
+package metric
 
 import (
 	"container/list"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/internal/global"
 	"go.opentelemetry.io/otel/metric/embedded"
 	"go.opentelemetry.io/otel/sdk/instrumentation"
 	"go.opentelemetry.io/otel/sdk/metric/exemplar"
 	"go.opentelemetry.io/otel/sdk/metric/internal"
 	"go.opentelemetry.io/otel/sdk/metric/internal/aggregate"
-	"go.opentelemetry.io/otel/sdk/metric/internal/x"
+	"go.opentelemetry.io/otel/sdk/metric/internal/attrnorm"
+	"go.opentelemetry.io/otel/sdk/metric/internal/finish"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.opentelemetry.io/otel/sdk/resource"
 )
@@ -37,17 +42,26 @@ type instrumentSync struct {
 	compAgg     aggregate.ComputeAggregation
 }
 
-func newPipeline(res *resource.Resource, reader Reader, views []View, exemplarFilter exemplar.Filter) *pipeline {
+func newPipeline(
+	res *resource.Resource,
+	reader Reader,
+	views []View,
+	exemplarFilter exemplar.Filter,
+	cardinalityLimit int,
+	viewMatchingMode viewMatchingMode,
+) *pipeline {
 	if res == nil {
 		res = resource.Empty()
 	}
 	return &pipeline{
-		resource:        res,
-		reader:          reader,
-		views:           views,
-		int64Measures:   map[observableID[int64]][]aggregate.Measure[int64]{},
-		float64Measures: map[observableID[float64]][]aggregate.Measure[float64]{},
-		exemplarFilter:  exemplarFilter,
+		resource:         res,
+		reader:           reader,
+		views:            views,
+		int64Measures:    map[observableID[int64]][]aggregate.Measure[int64]{},
+		float64Measures:  map[observableID[float64]][]aggregate.Measure[float64]{},
+		exemplarFilter:   exemplarFilter,
+		cardinalityLimit: cardinalityLimit,
+		viewMatchingMode: viewMatchingMode,
 		// aggregations is lazy allocated when needed.
 	}
 }
@@ -65,12 +79,14 @@ type pipeline struct {
 	views  []View
 
 	sync.Mutex
-	int64Measures   map[observableID[int64]][]aggregate.Measure[int64]
-	float64Measures map[observableID[float64]][]aggregate.Measure[float64]
-	aggregations    map[instrumentation.Scope][]instrumentSync
-	callbacks       []func(context.Context) error
-	multiCallbacks  list.List
-	exemplarFilter  exemplar.Filter
+	int64Measures    map[observableID[int64]][]aggregate.Measure[int64]
+	float64Measures  map[observableID[float64]][]aggregate.Measure[float64]
+	aggregations     map[instrumentation.Scope][]instrumentSync
+	callbacks        []func(context.Context) error
+	multiCallbacks   list.List
+	exemplarFilter   exemplar.Filter
+	cardinalityLimit int
+	viewMatchingMode viewMatchingMode
 }
 
 // addInt64Measure adds a new int64 measure to the pipeline for each observer.
@@ -121,6 +137,14 @@ func (p *pipeline) addMultiCallback(c multiCallback) (unregister func()) {
 //
 // This method is safe to call concurrently.
 func (p *pipeline) produce(ctx context.Context, rm *metricdata.ResourceMetrics) error {
+	// Only check if context is already cancelled before starting, not inside or after callback loops.
+	// If this method returns after executing some callbacks but before running all aggregations,
+	// internal aggregation state can be corrupted and result in incorrect data returned
+	// by future produce calls.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	p.Lock()
 	defer p.Unlock()
 
@@ -130,25 +154,12 @@ func (p *pipeline) produce(ctx context.Context, rm *metricdata.ResourceMetrics) 
 		if e := c(ctx); e != nil {
 			err = errors.Join(err, e)
 		}
-		if err := ctx.Err(); err != nil {
-			rm.Resource = nil
-			clear(rm.ScopeMetrics) // Erase elements to let GC collect objects.
-			rm.ScopeMetrics = rm.ScopeMetrics[:0]
-			return err
-		}
 	}
 	for e := p.multiCallbacks.Front(); e != nil; e = e.Next() {
 		// TODO make the callbacks parallel. ( #3034 )
 		f := e.Value.(multiCallback)
 		if e := f(ctx); e != nil {
 			err = errors.Join(err, e)
-		}
-		if err := ctx.Err(); err != nil {
-			// This means the context expired before we finished running callbacks.
-			rm.Resource = nil
-			clear(rm.ScopeMetrics) // Erase elements to let GC collect objects.
-			rm.ScopeMetrics = rm.ScopeMetrics[:0]
-			return err
 		}
 	}
 
@@ -212,10 +223,11 @@ func newInserter[N int64 | float64](p *pipeline, vc *cache[string, instID]) *ins
 	}
 }
 
-// Instrument inserts the instrument inst with instUnit into a pipeline. All
-// views the pipeline contains are matched against, and any matching view that
-// creates a unique aggregate function will have its output inserted into the
-// pipeline and its input included in the returned slice.
+// Instrument inserts the instrument inst into a pipeline using the configured
+// view matching mode. In independent mode (default), all views the pipeline
+// contains are matched against, and each matching view that creates a unique
+// aggregate function has its output inserted into the pipeline. In composable
+// mode, matching views are combined to produce merged output metric streams.
 //
 // The returned aggregate function inputs are ensured to be deduplicated and
 // unique. If another view in another pipeline that is cached by this
@@ -229,38 +241,111 @@ func newInserter[N int64 | float64](p *pipeline, vc *cache[string, instID]) *ins
 // the OTel global logger.
 //
 // If the passed instrument would result in an incompatible aggregate function,
-// an error is returned and that aggregate function output is not inserted nor
-// is its input returned.
+// an error is returned in independent mode (in composable mode it falls back to
+// preceding views or reader default) and that aggregate function output is not
+// inserted nor is its input returned.
 //
 // If an instrument is determined to use a Drop aggregation, that instrument is
 // not inserted nor returned.
-func (i *inserter[N]) Instrument(inst Instrument, readerAggregation Aggregation) ([]aggregate.Measure[N], error) {
+func (i *inserter[N]) Instrument(
+	inst Instrument,
+	allowedKeys []attribute.Key,
+	optIn bool,
+	readerAggregation Aggregation,
+) ([]aggregate.Measure[N], error) {
+	var measures []aggregate.Measure[N]
+	err := i.forEachStream(streamConfig[N]{
+		inst:              inst,
+		allowedKeys:       allowedKeys,
+		optIn:             optIn,
+		readerAggregation: readerAggregation,
+		newAggregation:    i.newStreamAggregation,
+		yield:             func(agg aggVal[N]) { measures = append(measures, agg.Measure) },
+	})
+	return measures, err
+}
+
+// streamConfig bundles the shared parameters for resolving and inserting an
+// instrument's metric streams into a pipeline.
+type streamConfig[N int64 | float64] struct {
+	inst              Instrument
+	allowedKeys       []attribute.Key
+	optIn             bool
+	readerAggregation Aggregation
+	newAggregation    streamAggregationFactory[N]
+	yield             func(aggVal[N])
+}
+
+func (i *inserter[N]) forEachStream(cfg streamConfig[N]) error {
+	if i.pipeline.viewMatchingMode == viewMatchingModeComposable {
+		var matches []Stream
+		for _, v := range i.pipeline.views {
+			if s, match := v(cfg.inst); match {
+				matches = append(matches, s)
+			}
+		}
+		if len(matches) > 0 {
+			return i.composableInstrument(cfg, matches)
+		}
+		return i.defaultInstrument(cfg)
+	}
+	return i.independentInstrument(cfg)
+}
+
+// defaultInstrument resolves the implicit default stream when no views match.
+func (i *inserter[N]) defaultInstrument(cfg streamConfig[N]) error {
+	stream := Stream{
+		Name:        cfg.inst.Name,
+		Description: cfg.inst.Description,
+		Unit:        cfg.inst.Unit,
+	}
+	agg := i.cachedAggregator(
+		cfg.inst.Scope, cfg.inst.Kind, stream, cfg.allowedKeys, cfg.optIn, cfg.readerAggregation, cfg.newAggregation,
+	)
+	if agg.Err != nil {
+		return errors.Join(errCreatingAggregators, agg.Err)
+	}
+	if agg.Measure != nil {
+		cfg.yield(agg)
+	}
+	return nil
+}
+
+// independentInstrument resolves views using independent matching semantics.
+func (i *inserter[N]) independentInstrument(cfg streamConfig[N]) error {
 	var (
-		matched  bool
-		measures []aggregate.Measure[N]
+		matched bool
+		err     error
 	)
 
-	var err error
 	seen := make(map[uint64]struct{})
 	for _, v := range i.pipeline.views {
-		stream, match := v(inst)
+		stream, match := v(cfg.inst)
 		if !match {
 			continue
 		}
 		matched = true
-		in, id, e := i.cachedAggregator(inst.Scope, inst.Kind, stream, readerAggregation)
-		if e != nil {
-			err = errors.Join(err, e)
+		agg := i.cachedAggregator(
+			cfg.inst.Scope,
+			cfg.inst.Kind,
+			stream,
+			cfg.allowedKeys,
+			cfg.optIn,
+			cfg.readerAggregation,
+			cfg.newAggregation,
+		)
+		if agg.Err != nil {
+			err = errors.Join(err, agg.Err)
 		}
-		if in == nil { // Drop aggregation.
+		if agg.Measure == nil { // Drop aggregation.
 			continue
 		}
-		if _, ok := seen[id]; ok {
+		if _, ok := seen[agg.ID]; ok {
 			// This aggregate function has already been added.
 			continue
 		}
-		seen[id] = struct{}{}
-		measures = append(measures, in)
+		seen[agg.ID] = struct{}{}
+		cfg.yield(agg)
 	}
 
 	if err != nil {
@@ -268,27 +353,152 @@ func (i *inserter[N]) Instrument(inst Instrument, readerAggregation Aggregation)
 	}
 
 	if matched {
-		return measures, err
+		return err
 	}
 
-	// Apply implicit default view if no explicit matched.
-	stream := Stream{
-		Name:        inst.Name,
-		Description: inst.Description,
-		Unit:        inst.Unit,
+	defErr := i.defaultInstrument(cfg)
+	if defErr != nil {
+		err = errors.Join(err, defErr)
 	}
-	in, _, e := i.cachedAggregator(inst.Scope, inst.Kind, stream, readerAggregation)
-	if e != nil {
-		if err == nil {
-			err = errCreatingAggregators
+	return err
+}
+
+// composeAttributeFilters combines attribute filters from matching views using logical AND.
+// If no matching views specify an attribute filter, nil is returned.
+func composeAttributeFilters(streams []Stream) attribute.Filter {
+	var filters []attribute.Filter
+	for _, s := range streams {
+		if s.AttributeFilter != nil {
+			filters = append(filters, s.AttributeFilter)
 		}
-		err = errors.Join(err, e)
 	}
-	if in != nil {
-		// Ensured to have not seen given matched was false.
-		measures = append(measures, in)
+
+	if len(filters) == 0 {
+		return nil
 	}
-	return measures, err
+	if len(filters) == 1 {
+		return filters[0]
+	}
+
+	return func(kv attribute.KeyValue) bool {
+		for _, f := range filters {
+			if !f(kv) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// resolveAggregation selects the last matching view's aggregation, falling back
+// in reverse registration order if an aggregation is invalid or incompatible
+// with the instrument kind. If no valid compatible aggregation is specified,
+// nil is returned so the caller falls back to the reader default.
+func resolveAggregation(inst Instrument, streams []Stream) Aggregation {
+	for _, s := range slices.Backward(streams) {
+		if s.Aggregation != nil {
+			if e := s.Aggregation.err(); e != nil {
+				global.Error(
+					e, "invalid aggregation in composable view, falling back",
+					"instrument", inst.Name,
+					"aggregation", s.Aggregation,
+				)
+				continue
+			}
+			if e := isAggregatorCompatible(inst.Kind, s.Aggregation); e != nil {
+				global.Error(
+					e, "incompatible aggregation in composable view, falling back",
+					"instrument", inst.Name,
+					"aggregation", s.Aggregation,
+				)
+				continue
+			}
+			return s.Aggregation
+		}
+	}
+	return nil
+}
+
+// composableInstrument resolves matching views into output metric streams using composable
+// view matching semantics: views matching the same instrument are grouped by target stream
+// name, scalar properties use last-wins precedence, aggregations fall back in reverse order,
+// and attribute filters are composed with logical AND.
+func (i *inserter[N]) composableInstrument(cfg streamConfig[N], matches []Stream) error {
+	inst := cfg.inst
+	var explicitNames []string
+	seenNames := make(map[string]struct{})
+	for _, m := range matches {
+		if m.Name != "" && !strings.EqualFold(m.Name, inst.Name) {
+			norm := strings.ToLower(m.Name)
+			if _, ok := seenNames[norm]; !ok {
+				seenNames[norm] = struct{}{}
+				explicitNames = append(explicitNames, m.Name)
+			}
+		}
+	}
+
+	targetNames := explicitNames
+	if len(targetNames) == 0 {
+		targetNames = []string{inst.Name}
+	}
+
+	var (
+		err  error
+		seen = make(map[uint64]struct{})
+	)
+
+	for _, name := range targetNames {
+		var groupStreams []Stream
+		for _, m := range matches {
+			if strings.EqualFold(m.Name, name) || strings.EqualFold(m.Name, inst.Name) || m.Name == "" {
+				groupStreams = append(groupStreams, m)
+			}
+		}
+
+		resolved := Stream{
+			Name:        name,
+			Description: inst.Description,
+			Unit:        inst.Unit,
+		}
+
+		for _, s := range groupStreams {
+			if s.Description != inst.Description {
+				resolved.Description = s.Description
+			}
+			if s.Unit != inst.Unit {
+				resolved.Unit = s.Unit
+			}
+			if s.ExemplarReservoirProviderSelector != nil {
+				resolved.ExemplarReservoirProviderSelector = s.ExemplarReservoirProviderSelector
+			}
+			if s.enabled != nil {
+				resolved.enabled = s.enabled
+			}
+		}
+
+		resolved.Aggregation = resolveAggregation(inst, groupStreams)
+		resolved.AttributeFilter = composeAttributeFilters(groupStreams)
+
+		agg := i.cachedAggregator(
+			inst.Scope, inst.Kind, resolved, cfg.allowedKeys, cfg.optIn, cfg.readerAggregation, cfg.newAggregation,
+		)
+		if agg.Err != nil {
+			err = errors.Join(err, agg.Err)
+		}
+		if agg.Measure == nil {
+			continue
+		}
+		if _, ok := seen[agg.ID]; ok {
+			continue
+		}
+		seen[agg.ID] = struct{}{}
+		cfg.yield(agg)
+	}
+
+	if err != nil {
+		err = errors.Join(errCreatingAggregators, err)
+	}
+	return err
 }
 
 // addCallback registers a single instrument callback to be run when
@@ -299,14 +509,32 @@ func (i *inserter[N]) addCallback(cback func(context.Context) error) {
 	i.pipeline.callbacks = append(i.pipeline.callbacks, cback)
 }
 
-var aggIDCount uint64
+var aggIDCount atomic.Uint64
 
-// aggVal is the cached value in an aggregators cache.
+// aggVal is the instrument-facing value cached for a resolved metric stream.
 type aggVal[N int64 | float64] struct {
 	ID      uint64
 	Measure aggregate.Measure[N]
+	Finish  finish.Func
 	Err     error
 }
+
+// streamAggregation contains the operations of one resolved metric stream.
+// The pipeline retains compute; the instrument retains measure and, when
+// present, finish.
+type streamAggregation[N int64 | float64] struct {
+	measure aggregate.Measure[N]
+	compute aggregate.ComputeAggregation
+	finish  func(attribute.Distinct, time.Time)
+}
+
+// streamAggregationFactory constructs a stream's operations after its Builder
+// has been configured with the stream's temporality, limits, and filters.
+type streamAggregationFactory[N int64 | float64] func(
+	aggregate.Builder[N],
+	Aggregation,
+	InstrumentKind,
+) (streamAggregation[N], error)
 
 // readerDefaultAggregation returns the default aggregation for the instrument
 // kind based on the reader's aggregation preferences. This is used unless the
@@ -333,11 +561,9 @@ func (i *inserter[N]) readerDefaultAggregation(kind InstrumentKind) Aggregation 
 	return aggregation
 }
 
-// cachedAggregator returns the appropriate aggregate input and output
-// functions for an instrument configuration. If the exact instrument has been
-// created within the inst.Scope, those aggregate function instances will be
-// returned. Otherwise, new computed aggregate functions will be cached and
-// returned.
+// cachedAggregator returns the instrument-facing operations for a resolved
+// metric stream. On a cache miss, newAggregation constructs the stream's
+// operations and its compute operation is registered with the pipeline.
 //
 // If the instrument configuration conflicts with an instrument that has
 // already been created (e.g. description, unit, data type) a warning will be
@@ -347,7 +573,15 @@ func (i *inserter[N]) readerDefaultAggregation(kind InstrumentKind) Aggregation 
 //
 // If the instrument defines an unknown or incompatible aggregation, an error
 // is returned.
-func (i *inserter[N]) cachedAggregator(scope instrumentation.Scope, kind InstrumentKind, stream Stream, readerAggregation Aggregation) (meas aggregate.Measure[N], aggID uint64, err error) {
+func (i *inserter[N]) cachedAggregator( // nolint:revive // optIn is not a control flag.
+	scope instrumentation.Scope,
+	kind InstrumentKind,
+	stream Stream,
+	allowedKeys []attribute.Key,
+	optIn bool,
+	readerAggregation Aggregation,
+	newAggregation streamAggregationFactory[N],
+) aggVal[N] {
 	switch stream.Aggregation.(type) {
 	case nil:
 		// The aggregation was not overridden with a view. Use the aggregation
@@ -360,12 +594,29 @@ func (i *inserter[N]) cachedAggregator(scope instrumentation.Scope, kind Instrum
 	if stream.ExemplarReservoirProviderSelector == nil {
 		stream.ExemplarReservoirProviderSelector = DefaultExemplarReservoirProviderSelector
 	}
+	// If attribute_keys is not provided on the view (AttributeFilter == nil),
+	// use the advisory Attributes configured on the instrument (allowedKeys).
+	// allowedKeys == nil indicates that the WithDefaultAttributes option was not passed,
+	// and all keys are allowed. An empty (non-nil) slice indicates that the option was passed
+	// with an empty set of keys, and no keys are allowed.
+	if stream.AttributeFilter == nil && allowedKeys != nil {
+		stream.AttributeFilter = attribute.NewAllowKeysFilter(allowedKeys...)
+	}
+
+	isEnabled := stream.enabled != nil && *stream.enabled
+	isDisabled := stream.enabled != nil && !*stream.enabled
+	if (optIn && !isEnabled) || isDisabled {
+		stream.Aggregation = AggregationDrop{}
+	}
 
 	if err := isAggregatorCompatible(kind, stream.Aggregation); err != nil {
-		return nil, 0, fmt.Errorf(
+		return aggVal[N]{Err: fmt.Errorf(
 			"creating aggregator with instrumentKind: %d, aggregation %v: %w",
 			kind, stream.Aggregation, err,
-		)
+		)}
+	}
+	if _, ok := stream.Aggregation.(AggregationDrop); ok {
+		return aggVal[N]{}
 	}
 
 	id := i.instID(kind, stream)
@@ -379,22 +630,23 @@ func (i *inserter[N]) cachedAggregator(scope instrumentation.Scope, kind Instrum
 	normID := id.normalize()
 	cv := i.aggregators.Lookup(normID, func() aggVal[N] {
 		b := aggregate.Builder[N]{
-			Temporality:   i.pipeline.reader.temporality(kind),
-			ReservoirFunc: reservoirFunc[N](stream.ExemplarReservoirProviderSelector(stream.Aggregation), i.pipeline.exemplarFilter),
+			Temporality: i.pipeline.reader.temporality(kind),
+			ReservoirFunc: reservoirFunc[N](
+				kind,
+				stream.ExemplarReservoirProviderSelector(stream.Aggregation),
+				i.pipeline.exemplarFilter,
+			),
 		}
 		b.Filter = stream.AttributeFilter
 		// A value less than or equal to zero will disable the aggregation
 		// limits for the builder (an all the created aggregates).
-		// CardinalityLimit.Lookup returns 0 by default if unset (or
-		// unrecognized input). Use that value directly.
-		b.AggregationLimit, _ = x.CardinalityLimit.Lookup()
-
-		in, out, err := i.aggregateFunc(b, stream.Aggregation, kind)
+		b.AggregationLimit = i.getCardinalityLimit(kind)
+		funcs, err := newAggregation(b, stream.Aggregation, kind)
 		if err != nil {
-			return aggVal[N]{0, nil, err}
+			return aggVal[N]{Err: err}
 		}
-		if in == nil { // Drop aggregator.
-			return aggVal[N]{0, nil, nil}
+		if funcs.measure == nil { // Drop aggregator.
+			return aggVal[N]{}
 		}
 		i.pipeline.addSync(scope, instrumentSync{
 			// Use the first-seen name casing for this and all subsequent
@@ -402,12 +654,38 @@ func (i *inserter[N]) cachedAggregator(scope instrumentation.Scope, kind Instrum
 			name:        stream.Name,
 			description: stream.Description,
 			unit:        stream.Unit,
-			compAgg:     out,
+			compAgg:     funcs.compute,
 		})
-		id := atomic.AddUint64(&aggIDCount, 1)
-		return aggVal[N]{id, in, err}
+		var finishFunc finish.Func
+		if funcs.finish != nil {
+			finishDistinct := funcs.finish
+			filter := stream.AttributeFilter
+			finishFunc = func(kvs []attribute.KeyValue, t time.Time) {
+				// Canonicalize at the stream boundary so each resolved stream
+				// applies its own View filter before aggregate lookup.
+				finishDistinct(attrnorm.NewDistinct(kvs, filter), t)
+			}
+		}
+		id := aggIDCount.Add(1)
+		return aggVal[N]{
+			ID:      id,
+			Measure: funcs.measure,
+			Finish:  finishFunc,
+		}
 	})
-	return cv.Measure, cv.ID, cv.Err
+	return cv
+}
+
+// getCardinalityLimit returns the cardinality limit for the given instrument kind.
+// When the reader's selector returns fallback = true, the pipeline's global
+// limit is used, then the default if global is unset. When fallback is false,
+// the selector's limit is used (0 or less means unlimited).
+func (i *inserter[N]) getCardinalityLimit(kind InstrumentKind) int {
+	limit, fallback := i.pipeline.reader.cardinalityLimit(kind)
+	if fallback {
+		return i.pipeline.cardinalityLimit
+	}
+	return limit
 }
 
 // logConflict validates if an instrument with the same case-insensitive name
@@ -423,7 +701,7 @@ func (i *inserter[N]) logConflict(id instID) {
 	}
 
 	const msg = "duplicate metric stream definitions"
-	args := []interface{}{
+	args := []any{
 		"names", fmt.Sprintf("%q, %q", existing.Name, id.Name),
 		"descriptions", fmt.Sprintf("%q, %q", existing.Description, id.Description),
 		"kinds", fmt.Sprintf("%s, %s", existing.Kind, id.Kind),
@@ -457,7 +735,7 @@ func (i *inserter[N]) logConflict(id instID) {
 	global.Warn(msg, args...)
 }
 
-func (i *inserter[N]) instID(kind InstrumentKind, stream Stream) instID {
+func (*inserter[N]) instID(kind InstrumentKind, stream Stream) instID {
 	var zero N
 	return instID{
 		Name:        stream.Name,
@@ -468,61 +746,70 @@ func (i *inserter[N]) instID(kind InstrumentKind, stream Stream) instID {
 	}
 }
 
-// aggregateFunc returns new aggregate functions matching agg, kind, and
-// monotonic. If the agg is unknown or temporality is invalid, an error is
-// returned.
-func (i *inserter[N]) aggregateFunc(b aggregate.Builder[N], agg Aggregation, kind InstrumentKind) (meas aggregate.Measure[N], comp aggregate.ComputeAggregation, err error) {
+// newStreamAggregation constructs the operations matching agg and kind. If
+// agg is unknown, an error is returned.
+func (i *inserter[N]) newStreamAggregation(
+	b aggregate.Builder[N],
+	agg Aggregation,
+	kind InstrumentKind,
+) (result streamAggregation[N], err error) {
 	switch a := agg.(type) {
 	case AggregationDefault:
-		return i.aggregateFunc(b, DefaultAggregationSelector(kind), kind)
+		return i.newStreamAggregation(b, DefaultAggregationSelector(kind), kind)
 	case AggregationDrop:
-		// Return nil in and out to signify the drop aggregator.
+		// Return an empty stream to signify the drop aggregator.
 	case AggregationLastValue:
 		switch kind {
 		case InstrumentKindGauge:
-			meas, comp = b.LastValue()
+			result.measure, result.compute = b.LastValue()
 		case InstrumentKindObservableGauge:
-			meas, comp = b.PrecomputedLastValue()
+			result.measure, result.compute = b.PrecomputedLastValue()
 		}
 	case AggregationSum:
 		switch kind {
 		case InstrumentKindObservableCounter:
-			meas, comp = b.PrecomputedSum(true)
+			result.measure, result.compute = b.PrecomputedSum(true)
 		case InstrumentKindObservableUpDownCounter:
-			meas, comp = b.PrecomputedSum(false)
+			result.measure, result.compute = b.PrecomputedSum(false)
 		case InstrumentKindCounter, InstrumentKindHistogram:
-			meas, comp = b.Sum(true)
+			result.measure, result.compute = b.Sum(true)
 		default:
 			// InstrumentKindUpDownCounter, InstrumentKindObservableGauge, and
 			// instrumentKindUndefined or other invalid instrument kinds.
-			meas, comp = b.Sum(false)
+			result.measure, result.compute = b.Sum(false)
 		}
 	case AggregationExplicitBucketHistogram:
 		var noSum bool
 		switch kind {
-		case InstrumentKindUpDownCounter, InstrumentKindObservableUpDownCounter, InstrumentKindObservableGauge, InstrumentKindGauge:
+		case InstrumentKindUpDownCounter,
+			InstrumentKindObservableUpDownCounter,
+			InstrumentKindObservableGauge,
+			InstrumentKindGauge:
 			// The sum should not be collected for any instrument that can make
 			// negative measurements:
 			// https://github.com/open-telemetry/opentelemetry-specification/blob/v1.21.0/specification/metrics/sdk.md#histogram-aggregations
 			noSum = true
 		}
-		meas, comp = b.ExplicitBucketHistogram(a.Boundaries, a.NoMinMax, noSum)
+		result.measure, result.compute = b.ExplicitBucketHistogram(a.Boundaries, a.NoMinMax, noSum)
 	case AggregationBase2ExponentialHistogram:
 		var noSum bool
 		switch kind {
-		case InstrumentKindUpDownCounter, InstrumentKindObservableUpDownCounter, InstrumentKindObservableGauge, InstrumentKindGauge:
+		case InstrumentKindUpDownCounter,
+			InstrumentKindObservableUpDownCounter,
+			InstrumentKindObservableGauge,
+			InstrumentKindGauge:
 			// The sum should not be collected for any instrument that can make
 			// negative measurements:
 			// https://github.com/open-telemetry/opentelemetry-specification/blob/v1.21.0/specification/metrics/sdk.md#histogram-aggregations
 			noSum = true
 		}
-		meas, comp = b.ExponentialBucketHistogram(a.MaxSize, a.MaxScale, a.NoMinMax, noSum)
+		result.measure, result.compute = b.ExponentialBucketHistogram(a.MaxSize, a.MaxScale, a.NoMinMax, noSum)
 
 	default:
 		err = errUnknownAggregation
 	}
 
-	return meas, comp, err
+	return result, err
 }
 
 // isAggregatorCompatible checks if the aggregation can be used by the instrument.
@@ -556,7 +843,11 @@ func isAggregatorCompatible(kind InstrumentKind, agg Aggregation) error {
 		}
 	case AggregationSum:
 		switch kind {
-		case InstrumentKindObservableCounter, InstrumentKindObservableUpDownCounter, InstrumentKindCounter, InstrumentKindHistogram, InstrumentKindUpDownCounter:
+		case InstrumentKindObservableCounter,
+			InstrumentKindObservableUpDownCounter,
+			InstrumentKindCounter,
+			InstrumentKindHistogram,
+			InstrumentKindUpDownCounter:
 			return nil
 		default:
 			// TODO: review need for aggregation check after
@@ -583,10 +874,17 @@ func isAggregatorCompatible(kind InstrumentKind, agg Aggregation) error {
 // measurement.
 type pipelines []*pipeline
 
-func newPipelines(res *resource.Resource, readers []Reader, views []View, exemplarFilter exemplar.Filter) pipelines {
+func newPipelines(
+	res *resource.Resource,
+	readers []Reader,
+	views []View,
+	exemplarFilter exemplar.Filter,
+	cardinalityLimit int,
+	viewMatchingMode viewMatchingMode,
+) pipelines {
 	pipes := make([]*pipeline, 0, len(readers))
 	for _, r := range readers {
-		p := newPipeline(res, r, views, exemplarFilter)
+		p := newPipeline(res, r, views, exemplarFilter, cardinalityLimit, viewMatchingMode)
 		r.register(p)
 		pipes = append(pipes, p)
 	}
@@ -622,12 +920,16 @@ func newResolver[N int64 | float64](p pipelines, vc *cache[string, instID]) reso
 
 // Aggregators returns the Aggregators that must be updated by the instrument
 // defined by key.
-func (r resolver[N]) Aggregators(id Instrument) ([]aggregate.Measure[N], error) {
+func (r resolver[N]) Aggregators(
+	id Instrument,
+	allowedKeys []attribute.Key,
+	optIn bool,
+) ([]aggregate.Measure[N], error) {
 	var measures []aggregate.Measure[N]
 
 	var err error
 	for _, i := range r.inserters {
-		in, e := i.Instrument(id, i.readerDefaultAggregation(id.Kind))
+		in, e := i.Instrument(id, allowedKeys, optIn, i.readerDefaultAggregation(id.Kind))
 		if e != nil {
 			err = errors.Join(err, e)
 		}
@@ -638,18 +940,23 @@ func (r resolver[N]) Aggregators(id Instrument) ([]aggregate.Measure[N], error) 
 
 // HistogramAggregators returns the histogram Aggregators that must be updated by the instrument
 // defined by key. If boundaries were provided on instrument instantiation, those take precedence
-// over boundaries provided by the reader.
-func (r resolver[N]) HistogramAggregators(id Instrument, boundaries []float64) ([]aggregate.Measure[N], error) {
+// over boundaries provided by the reader. A non-nil empty slice requests a single bucket.
+func (r resolver[N]) HistogramAggregators(
+	id Instrument,
+	allowedKeys []attribute.Key,
+	boundaries []float64,
+	optIn bool,
+) ([]aggregate.Measure[N], error) {
 	var measures []aggregate.Measure[N]
 
 	var err error
 	for _, i := range r.inserters {
 		agg := i.readerDefaultAggregation(id.Kind)
-		if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && len(boundaries) > 0 {
+		if histAgg, ok := agg.(AggregationExplicitBucketHistogram); ok && boundaries != nil {
 			histAgg.Boundaries = boundaries
 			agg = histAgg
 		}
-		in, e := i.Instrument(id, agg)
+		in, e := i.Instrument(id, allowedKeys, optIn, agg)
 		if e != nil {
 			err = errors.Join(err, e)
 		}
